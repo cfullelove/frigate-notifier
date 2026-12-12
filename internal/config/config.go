@@ -15,8 +15,10 @@ type Config struct {
 	HomeAssistant HomeAssistant `yaml:"home_assistant"`
 	Frigate       Frigate       `yaml:"frigate"`
 	Gemini        Gemini        `yaml:"gemini"`
+	OpenRouter    OpenRouter    `yaml:"openrouter"`
 	Telegram      Telegram      `yaml:"telegram"`
 	Filter        Filter        `yaml:"filter"`
+	Gates         []Gate        `yaml:"gates"`
 	Processing    Processing    `yaml:"processing"`
 	Logging       Logging       `yaml:"logging"`
 }
@@ -63,6 +65,70 @@ type Gemini struct {
 	Prompt  string        `yaml:"prompt"`
 	Timeout time.Duration `yaml:"timeout"`
 }
+type OpenRouter struct {
+	APIKey  string        `yaml:"api_key"`
+	BaseURL string        `yaml:"base_url"`
+	Model   string        `yaml:"model"`
+	Timeout time.Duration `yaml:"timeout"`
+}
+
+const (
+	ProviderGemini              = "gemini"
+	ProviderOpenRouterDecisions = "openrouter_decisions"
+	ProviderOpenRouterChat      = "openrouter_chat"
+
+	defaultDecisionModel = "typesafe/jev-1.14"
+	defaultThreshold     = 0.5
+)
+
+// Gate is one visual question that can trigger a notification. Gates are
+// evaluated independently after the alarm/profile filter allows a review.
+type Gate struct {
+	Name          string   `yaml:"name"`
+	Provider      string   `yaml:"provider"`
+	Model         string   `yaml:"model"`
+	Prompt        string   `yaml:"prompt"`
+	Question      string   `yaml:"question"`
+	CriteriaTrue  string   `yaml:"criteria_true"`
+	CriteriaFalse string   `yaml:"criteria_false"`
+	Message       string   `yaml:"message"`
+	Threshold     *float64 `yaml:"threshold"`
+	Profiles      []string `yaml:"profiles"`
+	Cameras       []string `yaml:"cameras"`
+	AlarmStates   []string `yaml:"alarm_states"`
+	// ResultFormat selects the Gemini response schema. It is set automatically
+	// for the implicit legacy gate and otherwise defaults to "match".
+	ResultFormat string `yaml:"result_format"`
+}
+
+// GateModel returns the configured model for a gate, falling back to the
+// provider default.
+func (c Config) GateModel(g Gate) string {
+	if g.Model != "" {
+		return g.Model
+	}
+	switch g.Provider {
+	case ProviderGemini:
+		return c.Gemini.Model
+	case ProviderOpenRouterDecisions:
+		if c.OpenRouter.Model != "" {
+			return c.OpenRouter.Model
+		}
+		return defaultDecisionModel
+	case ProviderOpenRouterChat:
+		return c.OpenRouter.Model
+	}
+	return ""
+}
+
+// ThresholdValue returns the gate threshold, defaulting to 0.5.
+func (g Gate) ThresholdValue() float64 {
+	if g.Threshold == nil {
+		return defaultThreshold
+	}
+	return *g.Threshold
+}
+
 type Telegram struct {
 	BotToken string        `yaml:"bot_token"`
 	ChatID   string        `yaml:"chat_id"`
@@ -171,29 +237,71 @@ func (c *Config) Validate() error {
 	}
 	c.Frigate.BaseURL = strings.TrimRight(c.Frigate.BaseURL, "/")
 	c.HomeAssistant.URL = strings.TrimRight(c.HomeAssistant.URL, "/")
-	req := func(v, n string) error {
-		if strings.TrimSpace(v) == "" {
-			return fmt.Errorf("missing required %s", n)
-		}
-		return nil
+	c.OpenRouter.BaseURL = strings.TrimRight(strings.TrimSpace(c.OpenRouter.BaseURL), "/")
+	if c.OpenRouter.BaseURL == "" {
+		c.OpenRouter.BaseURL = "https://openrouter.ai/api"
 	}
-	for _, x := range []struct{ v, n string }{{c.MQTT.Broker, "mqtt.broker"}, {c.MQTT.ClientID, "mqtt.client_id"}, {c.MQTT.Topic, "mqtt.topic"}, {c.HomeAssistant.URL, "home_assistant.url"}, {c.HomeAssistant.Token, "home_assistant.token"}, {c.HomeAssistant.AlarmEntityID, "home_assistant.alarm_entity_id"}, {c.Frigate.BaseURL, "frigate.base_url"}, {c.Gemini.APIKey, "gemini.api_key"}, {c.Gemini.Model, "gemini.model"}, {c.Gemini.Prompt, "gemini.prompt"}, {c.Telegram.BotToken, "telegram.bot_token"}, {c.Telegram.ChatID, "telegram.chat_id"}} {
-		if e := req(x.v, x.n); e != nil {
-			return e
+
+	// An absent gates list preserves the original single-prompt behaviour.
+	if len(c.Gates) == 0 {
+		if strings.TrimSpace(c.Gemini.Prompt) == "" {
+			return fmt.Errorf("missing required gemini.prompt")
+		}
+		c.Gates = []Gate{{Name: "Person", Provider: ProviderGemini, Prompt: c.Gemini.Prompt, ResultFormat: "has_person"}}
+	}
+
+	usesGemini, usesOpenRouter := false, false
+	for i := range c.Gates {
+		switch c.Gates[i].Provider {
+		case ProviderGemini:
+			usesGemini = true
+		case ProviderOpenRouterDecisions, ProviderOpenRouterChat:
+			usesOpenRouter = true
+		default:
+			return fmt.Errorf("gate %q has invalid provider", c.Gates[i].Name)
+		}
+	}
+	if usesOpenRouter && c.OpenRouter.Timeout == 0 {
+		c.OpenRouter.Timeout = 30 * time.Second
+	}
+
+	required := []struct{ v, n string }{{c.MQTT.Broker, "mqtt.broker"}, {c.MQTT.ClientID, "mqtt.client_id"}, {c.MQTT.Topic, "mqtt.topic"}, {c.HomeAssistant.URL, "home_assistant.url"}, {c.HomeAssistant.Token, "home_assistant.token"}, {c.HomeAssistant.AlarmEntityID, "home_assistant.alarm_entity_id"}, {c.Frigate.BaseURL, "frigate.base_url"}, {c.Telegram.BotToken, "telegram.bot_token"}, {c.Telegram.ChatID, "telegram.chat_id"}}
+	if usesGemini {
+		required = append(required, struct{ v, n string }{c.Gemini.APIKey, "gemini.api_key"}, struct{ v, n string }{c.Gemini.Model, "gemini.model"})
+	}
+	if usesOpenRouter {
+		required = append(required, struct{ v, n string }{c.OpenRouter.APIKey, "openrouter.api_key"})
+	}
+	for _, x := range required {
+		if strings.TrimSpace(x.v) == "" {
+			return fmt.Errorf("missing required %s", x.n)
 		}
 	}
 	if c.MQTT.QoS > 2 {
 		return fmt.Errorf("mqtt.qos must be 0..2")
 	}
-	for _, item := range []struct {
+	durations := []struct {
 		name  string
 		value time.Duration
 	}{
 		{"mqtt.connect_timeout", c.MQTT.ConnectTimeout}, {"mqtt.reconnect_delay", c.MQTT.ReconnectDelay},
 		{"home_assistant.connect_timeout", c.HomeAssistant.ConnectTimeout}, {"home_assistant.reconnect_delay", c.HomeAssistant.ReconnectDelay}, {"home_assistant.state_max_age", c.HomeAssistant.StateMaxAge}, {"home_assistant.state_refresh_interval", c.HomeAssistant.StateRefreshInterval},
 		{"frigate.request_timeout", c.Frigate.RequestTimeout}, {"frigate.snapshot.retry_delay", c.Frigate.Snapshot.RetryDelay}, {"frigate.clip.retry_delay", c.Frigate.Clip.RetryDelay}, {"frigate.clip.timeout", c.Frigate.Clip.Timeout},
-		{"gemini.timeout", c.Gemini.Timeout}, {"telegram.timeout", c.Telegram.Timeout}, {"processing.event_ttl", c.Processing.EventTTL}, {"processing.shutdown_timeout", c.Processing.ShutdownTimeout},
-	} {
+		{"telegram.timeout", c.Telegram.Timeout}, {"processing.event_ttl", c.Processing.EventTTL}, {"processing.shutdown_timeout", c.Processing.ShutdownTimeout},
+	}
+	if usesGemini {
+		durations = append(durations, struct {
+			name  string
+			value time.Duration
+		}{"gemini.timeout", c.Gemini.Timeout})
+	}
+	if usesOpenRouter {
+		durations = append(durations, struct {
+			name  string
+			value time.Duration
+		}{"openrouter.timeout", c.OpenRouter.Timeout})
+	}
+	for _, item := range durations {
 		if item.value <= 0 {
 			return fmt.Errorf("%s must be positive", item.name)
 		}
@@ -224,6 +332,59 @@ func (c *Config) Validate() error {
 		}
 		if len(r.AlarmStates) == 0 && len(r.ProfileNames) == 0 {
 			return fmt.Errorf("rule %q has no conditions", r.Name)
+		}
+	}
+	seenGates := map[string]bool{}
+	for i := range c.Gates {
+		g := &c.Gates[i]
+		if strings.TrimSpace(g.Name) == "" || seenGates[g.Name] {
+			return fmt.Errorf("gate names must be unique and non-empty")
+		}
+		seenGates[g.Name] = true
+		model := c.GateModel(*g)
+		if strings.TrimSpace(model) == "" {
+			return fmt.Errorf("gate %q requires a model", g.Name)
+		}
+		g.Model = model
+		if g.Threshold == nil {
+			v := defaultThreshold
+			g.Threshold = &v
+		}
+		if *g.Threshold < 0 || *g.Threshold > 1 {
+			return fmt.Errorf("gate %q threshold must be 0..1", g.Name)
+		}
+		for _, values := range [][]string{g.Profiles, g.Cameras, g.AlarmStates} {
+			for _, v := range values {
+				if strings.TrimSpace(v) == "" {
+					return fmt.Errorf("gate %q scope values must be non-empty", g.Name)
+				}
+			}
+		}
+		switch g.Provider {
+		case ProviderGemini:
+			if strings.TrimSpace(g.Prompt) == "" {
+				return fmt.Errorf("gate %q requires prompt", g.Name)
+			}
+			if g.ResultFormat == "" {
+				g.ResultFormat = "match"
+			}
+			if g.ResultFormat != "match" && g.ResultFormat != "has_person" {
+				return fmt.Errorf("gate %q has invalid result_format", g.Name)
+			}
+		case ProviderOpenRouterDecisions:
+			if strings.TrimSpace(g.Question) == "" {
+				return fmt.Errorf("gate %q requires question", g.Name)
+			}
+			if g.ResultFormat != "" {
+				return fmt.Errorf("gate %q cannot set result_format", g.Name)
+			}
+		case ProviderOpenRouterChat:
+			if strings.TrimSpace(g.Prompt) == "" {
+				return fmt.Errorf("gate %q requires prompt", g.Name)
+			}
+			if g.ResultFormat != "" {
+				return fmt.Errorf("gate %q cannot set result_format", g.Name)
+			}
 		}
 	}
 	return nil

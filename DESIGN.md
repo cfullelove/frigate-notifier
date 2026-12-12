@@ -228,6 +228,23 @@ gemini:
 
     Respond ONLY with the strictly raw JSON object. NO Markdown Code Blocks
 
+# Optional: required only when a gate uses an openrouter_* provider.
+openrouter:
+  api_key: "${OPENROUTER_API_KEY}"
+  base_url: https://openrouter.ai/api
+  model: typesafe/jev-1.14
+  timeout: 30s
+
+# Optional. When absent, gemini.prompt is the implicit single "Person" gate.
+# gates:
+#   - name: Hot tub lid open
+#     provider: openrouter_decisions
+#     model: typesafe/jev-1.14
+#     question: "Is the hot tub lid visibly open?"
+#     threshold: 0.8
+#     message: "The hot tub lid appears to be open."
+#     profiles: [Back Yard]
+
 telegram:
   bot_token: "${TELEGRAM_BOT_TOKEN}"
   chat_id: "${TELEGRAM_CHAT_ID}"
@@ -411,6 +428,9 @@ GET {base_url}/api/{camera_name}/start/{start_ts}/end/{end_ts}/clip.mp4
 
 Use:
 
+- source: `clip` (default) requests `/clip.mp4`; `preview` requests
+  `/preview.mp4`. Reject unknown values at startup instead of silently
+  falling back to recordings;
 - camera: first linked event camera, falling back to `after.cameras[0]`;
 - start: the review start time;
 - end: the completed review end time.
@@ -481,6 +501,31 @@ If there is no person, add a humorous explanation as to why the classification m
 
 Respond ONLY with the strictly raw JSON object. NO Markdown Code Blocks
 ```
+
+### 10.4 Pluggable gates
+
+`gemini` remains the default analyser. A `gates` list may define any number of
+independent visual questions; each gate selects a provider and optional model
+and may be scoped by `alarm_states`, `profiles`, and `cameras`. A review is
+notified when at least one applicable gate matches. Every matched gate
+contributes one line to a single photo caption; the review still produces
+exactly one clip.
+
+Supported providers:
+
+- `gemini`: structured `{match, description}` output. The implicit legacy gate
+  keeps the original `{has_person, description}` output.
+- `openrouter_decisions`: `POST {openrouter.base_url}/alpha/decisions`, with one
+  `noul` question per gate sharing a model. The gate matches when the returned
+  yes-probability is at least `threshold` (0–1, default 0.5). `typesafe/jev-1.14`
+  is the default model and other decision models use the same API.
+- `openrouter_chat`: `POST {openrouter.base_url}/v1/chat/completions` with an
+  image data URL and a strict JSON schema, for arbitrary vision models.
+
+Provider errors, timeouts, malformed answers, and missing fields fail closed
+for that gate and are logged as analysis failures rather than confirmed false
+positives. Gate names must be unique. Logs include gate name, provider model,
+match, confidence, and duration, but never credentials or media.
 
 ## 11. Telegram integration
 
@@ -951,6 +996,13 @@ Implementation is complete when all of the following are true:
 15. SIGINT/SIGTERM triggers bounded graceful shutdown and temporary files are cleaned up.
 16. Unit/integration-style tests cover the principal successful, denied, false-positive, failure, duplicate and race flows.
 17. `go test -race ./...` passes.
+18. A configured gate list replaces the implicit person gate; an omitted gate
+    list preserves the original single-prompt behaviour byte for byte.
+19. Applicable gates are scoped by profile, camera, and alarm state, evaluated
+    concurrently, and any match sends exactly one Telegram photo with a
+    combined caption and exactly one clip.
+20. A failed gate never matches or suppresses another gate's match, and no
+    provider credential or media content appears in logs or errors.
 
 ## 22. Implementation notes and permitted judgement calls
 

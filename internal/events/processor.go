@@ -2,15 +2,16 @@ package events
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/example/frigate-notifier/internal/analysis"
 	"github.com/example/frigate-notifier/internal/config"
 	"github.com/example/frigate-notifier/internal/filter"
 	"github.com/example/frigate-notifier/internal/frigate"
-	"github.com/example/frigate-notifier/internal/gemini"
 	"github.com/example/frigate-notifier/internal/homeassistant"
 	"github.com/example/frigate-notifier/internal/logging"
 	"github.com/example/frigate-notifier/internal/mqttclient"
@@ -43,7 +44,10 @@ type Processor struct {
 		Snapshot(context.Context, string) ([]byte, string, error)
 		Clip(context.Context, string, string, string) (frigate.LocalMedia, error)
 	}
-	ai      gemini.Analyser
+	ai interface {
+		Evaluate(context.Context, analysis.ReviewContext, []byte, string) []analysis.Result
+		Applicable(analysis.ReviewContext) int
+	}
 	notify  telegram.Notifier
 	log     *slog.Logger
 	mu      sync.Mutex
@@ -53,7 +57,10 @@ type Processor struct {
 func New(c config.Config, a homeassistant.Provider, f interface {
 	Snapshot(context.Context, string) ([]byte, string, error)
 	Clip(context.Context, string, string, string) (frigate.LocalMedia, error)
-}, g gemini.Analyser, n telegram.Notifier, l *slog.Logger) *Processor {
+}, g interface {
+	Evaluate(context.Context, analysis.ReviewContext, []byte, string) []analysis.Result
+	Applicable(analysis.ReviewContext) int
+}, n telegram.Notifier, l *slog.Logger) *Processor {
 	return &Processor{cfg: c, alarm: a, frig: f, ai: g, notify: n, log: logging.Default(l), records: map[string]*record{}}
 }
 
@@ -117,6 +124,12 @@ func (p *Processor) new(ctx context.Context, d *mqttclient.ReviewData) {
 		p.complete(ctx, d.ID, ignored, 0)
 		return
 	}
+	review := reviewContext(d, a.State)
+	if p.ai.Applicable(review) == 0 {
+		p.log.Info("no gates applicable; review denied", fields...)
+		p.complete(ctx, d.ID, ignored, 0)
+		return
+	}
 	started := time.Now()
 	image, mime, err := p.frig.Snapshot(ctx, d.LinkedEvents[0].ID)
 	if err != nil {
@@ -126,20 +139,36 @@ func (p *Processor) new(ctx context.Context, d *mqttclient.ReviewData) {
 	}
 	p.log.Info("snapshot fetched", append(fields, "mime_type", mime, "duration_ms", time.Since(started).Milliseconds())...)
 	started = time.Now()
-	result, err := p.ai.Analyse(ctx, image, mime)
-	if err != nil {
-		p.log.Error("gemini analysis failed", append(fields, "error", err.Error(), "duration_ms", time.Since(started).Milliseconds())...)
-		p.complete(ctx, d.ID, failed, 0)
-		return
+	results := p.ai.Evaluate(ctx, review, image, mime)
+	matched := make([]analysis.Result, 0, len(results))
+	failures := 0
+	for _, r := range results {
+		values := append([]any{}, fields...)
+		values = append(values, "gate", r.GateName, "gate_match", r.Match, "confidence", r.Confidence)
+		if r.Err != nil {
+			failures++
+			p.log.Error("gate analysis failed", append(values, "error", r.Err.Error(), "duration_ms", time.Since(started).Milliseconds())...)
+			continue
+		}
+		values = append(values, "description", safeDescription(r.Description), "duration_ms", time.Since(started).Milliseconds())
+		p.log.Info("gate analysis completed", values...)
+		if r.Match {
+			matched = append(matched, r)
+		}
 	}
-	p.log.Info("gemini analysis completed", append(fields, "has_person", result.HasPerson, "description", safeDescription(result.Description), "duration_ms", time.Since(started).Milliseconds())...)
-	if !result.HasPerson {
-		p.log.Info("false positive; notification suppressed", fields...)
+	if len(matched) == 0 {
+		if failures == len(results) {
+			p.log.Error("all gate analyses failed; review denied", fields...)
+			p.complete(ctx, d.ID, failed, 0)
+			return
+		}
+		p.log.Info("no gate matched; notification suppressed", fields...)
 		p.complete(ctx, d.ID, ignored, 0)
 		return
 	}
+	p.log.Info("gates matched", append(fields, "matched_gates", len(matched))...)
 	started = time.Now()
-	messageID, err := p.notify.SendPhoto(ctx, image, mime, result.Description)
+	messageID, err := p.notify.SendPhoto(ctx, image, mime, captionFor(matched, len(p.cfg.Gates)))
 	if err != nil {
 		p.log.Error("telegram photo failed", append(fields, "error", err.Error(), "duration_ms", time.Since(started).Milliseconds())...)
 		p.complete(ctx, d.ID, failed, 0)
@@ -147,6 +176,41 @@ func (p *Processor) new(ctx context.Context, d *mqttclient.ReviewData) {
 	}
 	p.log.Info("telegram photo sent", append(fields, "telegram_message_id", messageID, "duration_ms", time.Since(started).Milliseconds())...)
 	p.complete(ctx, d.ID, notified, messageID)
+}
+
+func reviewContext(d *mqttclient.ReviewData, alarmState string) analysis.ReviewContext {
+	r := analysis.ReviewContext{Profile: d.ProfileName, AlarmState: alarmState, Objects: append([]string(nil), d.Objects...)}
+	if len(d.LinkedEvents) > 0 {
+		r.Camera = d.LinkedEvents[0].Camera
+	}
+	if r.Camera == "" && len(d.Cameras) > 0 {
+		r.Camera = d.Cameras[0]
+	}
+	return r
+}
+
+// captionFor joins every matched gate into one Telegram caption. A single
+// configured gate keeps the original description-only caption.
+func captionFor(matched []analysis.Result, gateCount int) string {
+	lines := make([]string, 0, len(matched))
+	for _, r := range matched {
+		text := strings.TrimSpace(r.Message)
+		if text == "" {
+			text = strings.TrimSpace(r.Description)
+		}
+		if text == "" {
+			text = r.GateName
+		}
+		if gateCount > 1 {
+			label := r.GateName
+			if r.Confidence > 0 {
+				label = fmt.Sprintf("%s (%.0f%%)", label, r.Confidence*100)
+			}
+			text = label + ": " + text
+		}
+		lines = append(lines, text)
+	}
+	return strings.Join(lines, "\n\n")
 }
 
 func (p *Processor) complete(ctx context.Context, id string, next status, messageID int64) {

@@ -38,6 +38,57 @@ gemini:
     If there is no person, add a humorous explanation as to why the classification might have failed.
 
     Respond ONLY with the strictly raw JSON object. NO Markdown Code Blocks
+
+# Optional OpenRouter provider. Required when any gate uses
+# openrouter_decisions (Jev and other decision models) or openrouter_chat
+# (any vision LLM).
+# openrouter:
+#   api_key: "${OPENROUTER_API_KEY}"
+#   base_url: https://openrouter.ai/api
+#   model: typesafe/jev-1.14
+#   timeout: 30s
+
+# Optional gates. When this list is absent, the gemini.prompt above is the
+# single implicit "Person" gate and has_person decides the notification.
+# When defined, gates replace the implicit gate and any gate may notify.
+#
+# gates:
+#   - name: Person
+#     provider: gemini
+#     model: gemini-2.5-flash
+#     prompt: |
+#       Return a JSON object {"match": bool, "description": string} describing
+#       whether a person is visible in the image.
+#     profiles: []
+#     cameras: []
+#
+#   - name: Hot tub lid open
+#     provider: openrouter_decisions
+#     model: typesafe/jev-1.14
+#     question: "Is the hot tub lid visibly open?"
+#     criteria_true: "The lid is flipped open or removed."
+#     criteria_false: "The lid is closed or the tub is covered."
+#     threshold: 0.8
+#     message: "The hot tub lid appears to be open."
+#     profiles: [Back Yard]
+#     cameras: [back_yard]
+#
+#   - name: Kids near hot tub unattended
+#     provider: openrouter_decisions
+#     model: typesafe/jev-1.14
+#     question: "Are children in or near the hot tub without an adult present?"
+#     message: "Children may be near the hot tub without an adult."
+#     threshold: 0.7
+#     profiles: [Back Yard]
+#
+#   - name: Package on porch
+#     provider: openrouter_chat
+#     model: anthropic/claude-sonnet-4
+#     prompt: |
+#       Return a JSON object {"match": bool, "description": string} describing
+#       whether a delivery package is visible.
+#     message: "A package is on the porch."
+#     profiles: [Front Door]
 telegram:
   bot_token: "${TELEGRAM_BOT_TOKEN}"
   chat_id: "${TELEGRAM_CHAT_ID}"
