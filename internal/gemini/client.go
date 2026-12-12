@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/example/frigate-notifier/internal/analysis"
 	"github.com/example/frigate-notifier/internal/config"
 	"io"
 	"net/http"
@@ -26,6 +27,8 @@ type Client struct {
 }
 
 func New(c config.Gemini) *Client { return &Client{c, &http.Client{Timeout: c.Timeout}} }
+
+// Parse validates the legacy has_person response.
 func Parse(s string) (Result, error) {
 	var raw map[string]json.RawMessage
 	if json.Unmarshal([]byte(s), &raw) != nil {
@@ -48,18 +51,67 @@ func Parse(s string) (Result, error) {
 	}
 	return r, nil
 }
+
+func personSchema() map[string]any {
+	return map[string]any{"type": "OBJECT", "properties": map[string]any{"has_person": map[string]string{"type": "BOOLEAN"}, "description": map[string]string{"type": "STRING"}}, "required": []string{"has_person", "description"}}
+}
+
+func matchSchema() map[string]any {
+	return map[string]any{"type": "OBJECT", "properties": map[string]any{"match": map[string]string{"type": "BOOLEAN"}, "description": map[string]string{"type": "STRING"}}, "required": []string{"match", "description"}}
+}
+
 func (c *Client) Analyse(ctx context.Context, image []byte, mime string) (Result, error) {
-	body := map[string]any{"contents": []any{map[string]any{"parts": []any{map[string]any{"text": c.c.Prompt}, map[string]any{"inline_data": map[string]string{"mime_type": mime, "data": base64.StdEncoding.EncodeToString(image)}}}}}, "generationConfig": map[string]any{"responseMimeType": "application/json", "responseSchema": map[string]any{"type": "OBJECT", "properties": map[string]any{"has_person": map[string]string{"type": "BOOLEAN"}, "description": map[string]string{"type": "STRING"}}, "required": []string{"has_person", "description"}}}}
+	text, err := c.generate(ctx, c.c.Prompt, personSchema(), image, mime)
+	if err != nil {
+		return Result{}, err
+	}
+	return Parse(text)
+}
+
+// Evaluate implements analysis.Provider for gemini gates.
+func (c *Client) Evaluate(ctx context.Context, requests []analysis.Request) []analysis.Result {
+	results := make([]analysis.Result, len(requests))
+	for i, req := range requests {
+		results[i] = c.evaluateOne(ctx, req)
+	}
+	return results
+}
+
+func (c *Client) evaluateOne(ctx context.Context, req analysis.Request) analysis.Result {
+	res := analysis.Result{GateName: req.Gate.Name, Message: req.Gate.Message}
+	prompt, schema := req.Gate.Prompt, matchSchema()
+	if req.Gate.ResultFormat == "has_person" {
+		prompt, schema = c.c.Prompt, personSchema()
+	} else if contextText := analysis.ReviewText(req.Review); contextText != "" {
+		prompt += "\n\nContext:\n" + contextText
+	}
+	text, err := c.generate(ctx, prompt, schema, req.Image, req.MIME)
+	if err != nil {
+		res.Err = err
+		return res
+	}
+	if req.Gate.ResultFormat == "has_person" {
+		legacy, err := Parse(text)
+		res.Match, res.Description, res.Err = legacy.HasPerson, legacy.Description, err
+		return res
+	}
+	decision, err := analysis.ParseDecision(text)
+	res.Match, res.Description, res.Err = decision.Match, decision.Description, err
+	return res
+}
+
+func (c *Client) generate(ctx context.Context, prompt string, schema map[string]any, image []byte, mime string) (string, error) {
+	body := map[string]any{"contents": []any{map[string]any{"parts": []any{map[string]any{"text": prompt}, map[string]any{"inline_data": map[string]string{"mime_type": mime, "data": base64.StdEncoding.EncodeToString(image)}}}}}, "generationConfig": map[string]any{"responseMimeType": "application/json", "responseSchema": schema}}
 	b, _ := json.Marshal(body)
 	u := "https://generativelanguage.googleapis.com/v1beta/models/" + c.c.Model + ":generateContent?key=" + c.c.APIKey
 	r, e := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(b))
 	if e != nil {
-		return Result{}, fmt.Errorf("gemini request creation failed")
+		return "", fmt.Errorf("gemini request creation failed")
 	}
 	r.Header.Set("Content-Type", "application/json")
 	resp, e := c.http.Do(r)
 	if e != nil {
-		return Result{}, fmt.Errorf("gemini request failed")
+		return "", fmt.Errorf("gemini request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
@@ -74,9 +126,9 @@ func (c *Client) Analyse(ctx context.Context, image []byte, mime string) (Result
 			message = string([]rune(message)[:509]) + "..."
 		}
 		if message != "" {
-			return Result{}, fmt.Errorf("gemini returned HTTP %d: %s", resp.StatusCode, message)
+			return "", fmt.Errorf("gemini returned HTTP %d: %s", resp.StatusCode, message)
 		}
-		return Result{}, fmt.Errorf("gemini returned HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("gemini returned HTTP %d", resp.StatusCode)
 	}
 	var out struct {
 		Candidates []struct {
@@ -88,7 +140,7 @@ func (c *Client) Analyse(ctx context.Context, image []byte, mime string) (Result
 		} `json:"candidates"`
 	}
 	if e = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); e != nil || len(out.Candidates) != 1 || len(out.Candidates[0].Content.Parts) != 1 || out.Candidates[0].Content.Parts[0].Text == "" {
-		return Result{}, fmt.Errorf("invalid gemini response")
+		return "", fmt.Errorf("invalid gemini response")
 	}
-	return Parse(out.Candidates[0].Content.Parts[0].Text)
+	return out.Candidates[0].Content.Parts[0].Text, nil
 }
